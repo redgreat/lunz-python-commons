@@ -1,0 +1,19 @@
+[project]
+name = "lunz-config"
+version = "0.1.0.dev0"
+description = "配置：YAML 低优先级源 + 环境变量覆盖 + 密钥非空校验"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "lunz-core>=0.1.0.dev0,<0.2",
+    "pydantic-settings>=2.8,<3",
+    "PyYAML>=6,<7",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lunz"]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"

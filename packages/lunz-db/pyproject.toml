@@ -1,0 +1,24 @@
+[project]
+name = "lunz-db"
+version = "0.1.0.dev0"
+description = "数据库：psycopg 连接池、Alembic 启动自动迁移、分页与乐观锁助手、procrastinate 集成"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "lunz-core>=0.1.0.dev0,<0.2",
+    "psycopg[binary,pool]>=3.2,<4",
+    "alembic>=1.14,<2",
+    "SQLAlchemy>=2.0,<3",
+]
+
+[project.optional-dependencies]
+jobs = ["procrastinate[alembic]>=3.12,<4"]
+test = ["pgserver>=0.1.4,<0.2"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lunz"]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"

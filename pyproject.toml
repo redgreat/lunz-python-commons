@@ -1,0 +1,72 @@
+# workspace 根：不发布，只管理 9 个包的联合开发、测试与检查
+[tool.uv]
+exclude-newer = "7 days"
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+lunz-core = { workspace = true }
+lunz-config = { workspace = true }
+lunz-logging = { workspace = true }
+lunz-http = { workspace = true }
+lunz-ucs = { workspace = true }
+lunz-signing = { workspace = true }
+lunz-db = { workspace = true }
+lunz-fastapi = { workspace = true }
+lunz-files = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "lunz-core",
+    "lunz-config",
+    "lunz-logging[sls]",
+    "lunz-http",
+    "lunz-ucs[fastapi,redis]",
+    "lunz-signing[redis,postgres,httpx,fastapi]",
+    "lunz-db[jobs,test]",
+    "lunz-fastapi",
+    "lunz-files[oss,magic,parse,postgres,fastapi]",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "pytest-cov>=6",
+    "respx>=0.22",
+    "time-machine>=2.16",
+    "ruff>=0.8",
+    "mypy>=1.13",
+    "types-PyYAML",
+    "pgserver>=0.1.4",
+    "fakeredis[lua]>=2.41.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["packages"]
+markers = [
+    "realpg: 需要真实 PostgreSQL（testcontainers）",
+    "realredis: 需要真实 Redis（testcontainers）",
+    "ucslive: 需要真实用户中心",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "S", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S101", "S105", "S106", "SIM105", "S110", "B008"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+namespace_packages = true
+explicit_package_bases = true
+mypy_path = "packages/lunz-core/src:packages/lunz-config/src:packages/lunz-logging/src:packages/lunz-http/src:packages/lunz-ucs/src:packages/lunz-signing/src:packages/lunz-db/src:packages/lunz-fastapi/src:packages/lunz-files/src"
+exclude = "(/tests/|/test_[^/]*\\.py$|/conftest\\.py$)"
+
+[[tool.mypy.overrides]]
+module = ["tests.*", "test_*", "*.tests.*", "pgserver.*", "fakeredis.*", "procrastinate.*", "uuid_utils.*"]
+disable_error_code = ["no-untyped-def", "type-arg", "untyped-decorator", "attr-defined", "import-untyped"]

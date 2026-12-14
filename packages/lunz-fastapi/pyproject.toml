@@ -1,0 +1,19 @@
+[project]
+name = "lunz-fastapi"
+version = "0.1.0.dev0"
+description = "FastAPI 助手：错误处理、请求 ID、请求日志、健康检查、分页模型、下载与 CSV 导出"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "lunz-core>=0.1.0.dev0,<0.2",
+    "lunz-logging>=0.1.0.dev0,<0.2",
+    "fastapi>=0.115,<1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lunz"]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"

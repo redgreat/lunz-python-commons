@@ -1,0 +1,19 @@
+[project]
+name = "lunz-http"
+version = "0.1.0.dev0"
+description = "出站 HTTP：httpx 客户端工厂、默认超时、SSRF 守卫、重试策略、错误脱敏"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "lunz-core>=0.1.0.dev0,<0.2",
+    "httpx>=0.28,<1",
+    "tenacity>=9,<10",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lunz"]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"

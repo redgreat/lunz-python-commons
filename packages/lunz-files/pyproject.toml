@@ -1,0 +1,24 @@
+[project]
+name = "lunz-files"
+version = "0.1.0.dev0"
+description = "附件管理：对象存储抽象（本地 / OSS）、上传校验、附件生命周期、文件解析"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "lunz-core>=0.1.0.dev0,<0.2",
+]
+
+[project.optional-dependencies]
+oss = ["alibabacloud-oss-v2>=1,<2"]
+magic = ["filetype>=1.2,<2"]
+parse = ["pypdf>=5,<8"]
+postgres = ["psycopg>=3.2,<4"]
+fastapi = ["python-multipart>=0.0.20,<0.1"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lunz"]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"

@@ -1,0 +1,24 @@
+[project]
+name = "lunz-ucs"
+version = "0.1.0.dev0"
+description = "用户中心 / 认证中心客户端：登录刷新、JWT 验签、菜单与按钮权限、角色映射"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "lunz-core>=0.1.0.dev0,<0.2",
+    "lunz-http>=0.1.0.dev0,<0.2",
+    "PyJWT[crypto]>=2.10,<3",
+    "httpx>=0.28,<1",
+]
+
+[project.optional-dependencies]
+fastapi = ["fastapi>=0.115,<1"]
+redis = ["redis>=6,<9"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lunz"]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"

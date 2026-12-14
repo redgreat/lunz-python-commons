@@ -10,7 +10,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-oss = ["alibabacloud-oss-v2>=1,<2"]
+oss = ["oss2>=2.18,<3"]
 magic = ["filetype>=1.2,<2"]
 parse = ["pypdf>=5,<8"]
 postgres = ["psycopg>=3.2,<4"]

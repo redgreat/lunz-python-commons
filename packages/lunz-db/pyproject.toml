@@ -14,6 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 jobs = ["procrastinate[alembic]>=3.12,<4"]
+mysql = ["asyncmy>=0.2.10,<0.4", "PyMySQL>=1.1,<2"]
 test = ["pgserver>=0.1.4,<0.2"]
 
 [tool.hatch.build.targets.wheel]

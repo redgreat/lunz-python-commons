@@ -15,10 +15,14 @@
     )
 
 行为（对应公共包文档 §4.3）：
-- pg_advisory_lock 保证多副本只有一个执行迁移，其余等待后发现已最新直接继续；
+- advisory lock 保证多副本只有一个执行迁移，其余等待后发现已最新直接继续
+  （PostgreSQL `pg_advisory_lock`；MySQL `GET_LOCK` —— 同为会话级互斥语义）；
 - 迁移只 upgrade，从不 downgrade；库版本高于代码（存在代码不知道的 revision）时拒绝启动；
 - auto_migrate=False 时只做版本校验，不执行 DDL；
 - 任何失败抛 MigrationError，由调用方决定退出进程。
+
+方言：`dialect` 缺省按 DSN scheme 推断（postgres/mysql）。锁与版本检查在同步
+线程内经 SQLAlchemy 引擎执行——两种库走同一套流程，差异收敛到 Dialect。
 """
 
 from __future__ import annotations
@@ -27,11 +31,15 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import psycopg
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Connection
+
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from lunz.db.dialects import Dialect, get_dialect
 
 logger = logging.getLogger("lunz.db.migrate")
 
@@ -50,13 +58,26 @@ class MigrationReport:
     heads: list[str] = field(default_factory=list)
 
 
-def to_sync_dsn(dsn: str) -> str:
-    """psycopg 连接串转 SQLAlchemy 同步 URL（Alembic 用同步引擎）。
+def to_sync_dsn(dsn: str, dialect: Dialect | None = None) -> str:
+    """运行时连接串转 SQLAlchemy 同步 URL（Alembic 用同步引擎）。
 
-    支持三种输入：postgresql:// URL、postgres:// URL、keyword/value conninfo
-    （host=... user=...）。keyword 形式用 psycopg 自己的解析器拆开，
+    PostgreSQL 支持三种输入：postgresql:// URL、postgres:// URL、keyword/value
+    conninfo（host=... user=...）；keyword 形式用 psycopg 自己的解析器拆开，
     再由 SQLAlchemy URL.create 重组——密码里的特殊字符（()+%@ 等）自动编码。
+    同步驱动同为 psycopg3（一个包同步异步皆可）。
+
+    MySQL 接受 mysql:// / mysql+pymysql:// / mysql+asyncmy://，统一改写为
+    同步驱动 mysql+pymysql://（迁移不跑在事件循环里，无需异步驱动）。
     """
+    if dialect is None:
+        dialect = get_dialect(dsn)
+    if dialect.name == "mysql":
+        for prefix in ("mysql+asyncmy://", "mysql+mysqldb://"):
+            if dsn.startswith(prefix):
+                return "mysql+pymysql://" + dsn[len(prefix) :]
+        if dsn.startswith("mysql://"):
+            return "mysql+pymysql://" + dsn[len("mysql://") :]
+        return dsn  # 已是 mysql+pymysql:// 或其它形态，交给 SQLAlchemy 校验
     if dsn.startswith("postgresql+psycopg://"):
         return dsn
     if dsn.startswith("postgresql://"):
@@ -69,13 +90,17 @@ def to_sync_dsn(dsn: str) -> str:
     from sqlalchemy.engine import URL
 
     parts = conninfo_to_dict(dsn)
+
+    def as_str(value: object) -> str | None:
+        return None if value is None else str(value)
+
     url = URL.create(
         "postgresql+psycopg",
-        username=parts.get("user"),
-        password=parts.get("password"),
-        host=parts.get("host"),
-        port=int(parts["port"]) if parts.get("port") else None,
-        database=parts.get("dbname"),
+        username=as_str(parts.get("user")),
+        password=as_str(parts.get("password")),
+        host=as_str(parts.get("host")),
+        port=int(str(parts["port"])) if parts.get("port") else None,
+        database=as_str(parts.get("dbname")),
     )
     return url.render_as_string(hide_password=False)
 
@@ -111,17 +136,90 @@ def script_revisions(script_location: str | Path) -> tuple[set[str], list[str]]:
     return all_revs, heads
 
 
-async def _current_revisions(conn: psycopg.AsyncConnection) -> list[str]:
-    try:
-        cursor = await conn.execute("SELECT version_num FROM alembic_version")
-        rows = await cursor.fetchall()
-        return sorted(row["version_num"] if isinstance(row, dict) else row[0] for row in rows)
-    except psycopg.errors.UndefinedTable:
-        return []
-
-
 def _run_upgrade(cfg: Config) -> None:
     command.upgrade(cfg, "heads")
+
+
+def _lock_sql(dialect: Dialect, lock_key: int, *, release: bool = False) -> str:
+    """渲染锁 SQL：key 是 int 或派生常量字符串，内联安全（不接受任何外部输入）。"""
+    if dialect.name == "mysql":
+        name = f"lunz-migration-{lock_key}"
+        return f"SELECT RELEASE_LOCK('{name}')" if release else f"SELECT GET_LOCK('{name}', 15)"
+    return f"SELECT pg_advisory_unlock({lock_key})" if release else f"SELECT pg_advisory_lock({lock_key})"
+
+
+def _current_revisions(conn: Connection) -> list[str]:
+    """读 alembic_version；表不存在（空库）返回空列表。
+
+    表存在性用 information_schema 判断（PG/MySQL 都有），避免按异常类型猜。
+    """
+    from sqlalchemy import text
+
+    exists = conn.execute(
+        text("SELECT table_name FROM information_schema.tables WHERE table_name = 'alembic_version'")
+    ).fetchone()
+    if exists is None:
+        return []
+    rows = conn.execute(text("SELECT version_num FROM alembic_version")).fetchall()
+    return sorted(str(row[0]) for row in rows)
+
+
+def _migrate_sync(cfg: Config, dialect: Dialect, lock_key: int, auto_migrate: bool) -> MigrationReport:
+    """同步线程内的迁移全过程：加锁 → 版本检查 → 升级 → 校验 → 放锁。
+
+    锁连接与 Alembic 引擎各自独立（与锁的语义不冲突：锁只是副本间互斥）。
+    """
+    from sqlalchemy import create_engine, text
+
+    all_revs, heads = script_revisions(cfg.get_main_option("script_location") or "")
+    url = (cfg.get_main_option("sqlalchemy.url") or "").replace("%%", "%")
+    engine = create_engine(url)
+    try:
+        with engine.connect() as conn:
+            conn = conn.execution_options(isolation_level="AUTOCOMMIT")
+            for stmt in dialect.session_setup_sql():
+                conn.execute(text(stmt))
+            lock_cursor = conn.execute(text(_lock_sql(dialect, lock_key)))
+            if dialect.name == "mysql":
+                row = lock_cursor.fetchone()
+                if row is None or row[0] != 1:
+                    raise MigrationError("获取迁移锁失败（GET_LOCK 超时）：有其它实例正在迁移或锁未释放")
+            try:
+                before = _current_revisions(conn)
+                unknown = [rev for rev in before if rev not in all_revs]
+                if unknown:
+                    raise MigrationError(
+                        f"数据库版本（{', '.join(unknown)}）高于当前代码，拒绝启动；请升级镜像或回滚代码部署"
+                    )
+
+                applied = False
+                if auto_migrate and sorted(before) != sorted(heads):
+                    logger.info("db.migrate 开始升级：%s -> %s", before or ["<empty>"], heads)
+                    try:
+                        _run_upgrade(cfg)
+                    except Exception as exc:  # noqa: BLE001 - alembic 异常类型多，统一包装
+                        raise MigrationError(f"迁移执行失败：{type(exc).__name__}: {exc}") from exc
+                    applied = True
+                elif not auto_migrate and sorted(before) != sorted(heads):
+                    raise MigrationError(
+                        f"auto_migrate=false 且数据库版本（{before or ['<empty>']}）落后于代码（{heads}），"
+                        "请先人工执行 alembic upgrade heads"
+                    )
+
+                after = _current_revisions(conn)
+                unknown_after = [rev for rev in after if rev not in all_revs]
+                if unknown_after:
+                    raise MigrationError(f"数据库存在代码不知道的 revision：{', '.join(unknown_after)}")
+                if sorted(after) != sorted(heads):
+                    raise MigrationError(f"迁移后版本（{after}）仍不等于代码 heads（{heads}）")
+                return MigrationReport(applied=applied, revisions_before=before, revisions_after=after, heads=heads)
+            finally:
+                try:
+                    conn.execute(text(_lock_sql(dialect, lock_key, release=True)))
+                except Exception:  # noqa: BLE001 - 放锁失败不遮蔽主异常；连接关闭即自动释放会话锁
+                    logger.warning("db.migrate 释放迁移锁失败（连接关闭会自动释放）", exc_info=True)
+    finally:
+        engine.dispose()
 
 
 async def upgrade_on_startup(
@@ -130,58 +228,31 @@ async def upgrade_on_startup(
     script_location: str | Path,
     lock_key: int = ADVISORY_LOCK_KEY_DEFAULT,
     auto_migrate: bool = True,
+    dialect: Dialect | str | None = None,
 ) -> MigrationReport:
     """启动自动迁移主流程。失败抛 MigrationError。"""
     script_location = Path(script_location)
     if not script_location.exists():
         raise MigrationError(f"迁移目录不存在：{script_location}")
 
-    all_revs, heads = script_revisions(script_location)
+    if dialect is None:
+        resolved = get_dialect(dsn)
+    elif isinstance(dialect, str):
+        resolved = get_dialect(dialect)
+    else:
+        resolved = dialect
+
+    _, heads = script_revisions(script_location)
     if not heads:
         raise MigrationError(f"迁移目录 {script_location} 内没有任何 revision")
 
+    cfg = make_alembic_config(script_location, to_sync_dsn(dsn, resolved))
     try:
-        conn = await psycopg.AsyncConnection.connect(dsn, autocommit=True)
-    except (psycopg.Error, OSError) as exc:
-        raise MigrationError(f"数据库连接失败：{type(exc).__name__}") from exc
-
-    try:
-        await conn.execute("SET lock_timeout = '10s'")
-        await conn.execute("SELECT pg_advisory_lock(%s)", (lock_key,))
-        try:
-            before = await _current_revisions(conn)
-            unknown = [rev for rev in before if rev not in all_revs]
-            if unknown:
-                raise MigrationError(
-                    f"数据库版本（{', '.join(unknown)}）高于当前代码，拒绝启动；请升级镜像或回滚代码部署"
-                )
-
-            applied = False
-            if auto_migrate and sorted(before) != sorted(heads):
-                cfg = make_alembic_config(script_location, to_sync_dsn(dsn))
-                logger.info("db.migrate 开始升级：%s -> %s", before or ["<empty>"], heads)
-                try:
-                    await asyncio.to_thread(_run_upgrade, cfg)
-                except Exception as exc:  # noqa: BLE001 - alembic 异常类型多，统一包装
-                    raise MigrationError(f"迁移执行失败：{type(exc).__name__}: {exc}") from exc
-                applied = True
-            elif not auto_migrate and sorted(before) != sorted(heads):
-                raise MigrationError(
-                    f"auto_migrate=false 且数据库版本（{before or ['<empty>']}）落后于代码（{heads}），"
-                    "请先人工执行 alembic upgrade heads"
-                )
-
-            after = await _current_revisions(conn)
-            unknown_after = [rev for rev in after if rev not in all_revs]
-            if unknown_after:
-                raise MigrationError(f"数据库存在代码不知道的 revision：{', '.join(unknown_after)}")
-            if sorted(after) != sorted(heads):
-                raise MigrationError(f"迁移后版本（{after}）仍不等于代码 heads（{heads}）")
-            return MigrationReport(applied=applied, revisions_before=before, revisions_after=after, heads=heads)
-        finally:
-            await conn.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
-    finally:
-        await conn.close()
+        return await asyncio.to_thread(_migrate_sync, cfg, resolved, lock_key, auto_migrate)
+    except MigrationError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 连接失败等统一包装
+        raise MigrationError(f"数据库连接失败或迁移异常：{type(exc).__name__}: {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -236,3 +307,15 @@ def env_main() -> None:
         run_migrations_offline()
     else:
         run_migrations_online()
+
+
+__all__ = [
+    "ADVISORY_LOCK_KEY_DEFAULT",
+    "MigrationError",
+    "MigrationReport",
+    "env_main",
+    "make_alembic_config",
+    "script_revisions",
+    "to_sync_dsn",
+    "upgrade_on_startup",
+]

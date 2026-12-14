@@ -11,6 +11,9 @@ dependencies = [
     "PyYAML>=6,<7",
 ]
 
+[project.optional-dependencies]
+remote = ["httpx>=0.28,<1"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/lunz"]
 

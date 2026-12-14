@@ -21,11 +21,12 @@ from __future__ import annotations
 
 import os
 import re
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -34,6 +35,46 @@ from pydantic_settings import (
 
 ENV_PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 SENSITIVE_WORDS = ("secret", "password", "token", "key", "credential")
+
+# 当次装载要并入 YAML 层的配置中心 overlay（load 期间有效；构造是同步单线程，无竞态）
+_REMOTE_OVERLAY: ContextVar[dict[str, Any] | None] = ContextVar("lunz_remote_overlay", default=None)
+
+
+class ApolloBootstrap(BaseModel):
+    """Apollo 引导配置（本身是启动硬性配置，放 config.yml / 环境变量）。"""
+
+    server_url: str = ""
+    app_id: str = ""
+    cluster: str = "default"
+    secret: str = ""
+    namespaces: list[str] = Field(default_factory=lambda: ["application"])
+
+
+class NacosBootstrap(BaseModel):
+    """Nacos 引导配置。"""
+
+    server_url: str = ""
+    username: str = ""
+    password: str = ""
+    namespace_id: str = ""
+    group: str = "DEFAULT_GROUP"
+    data_ids: list[str] = Field(default_factory=list)
+
+
+class ConfigCenterSettings(BaseModel):
+    """配置中心引导块：enable 后启动期从远程拉取 overlay 并入配置。
+
+    定位：**启动期硬性配置的外部化**，与 config.yml 同语义（不做热生效）。
+    优先级：环境变量 > 配置中心 > YAML 文件 > 默认值。
+    required=True（默认）时拉取失败即中止启动——配置中心承载的多为数据库、
+    Redis 这类缺了根本起不来的配置，降级启动没有意义；确实可选的场景再关。
+    """
+
+    enabled: bool = False
+    provider: str = ""  # apollo / nacos
+    required: bool = True
+    apollo: ApolloBootstrap = Field(default_factory=ApolloBootstrap)
+    nacos: NacosBootstrap = Field(default_factory=NacosBootstrap)
 
 
 class MissingConfigError(RuntimeError):
@@ -88,6 +129,13 @@ class YamlConfigSource(PydanticBaseSettingsSource):
         super().__init__(settings_cls)
         self._data = load_yaml_config(config_file) if config_file else {}
 
+    @classmethod
+    def from_data(cls, settings_cls: type[BaseSettings], data: dict[str, Any]) -> YamlConfigSource:
+        """用已装载/合并好的数据构造（配置中心 overlay 并入走这里）。"""
+        source = cls(settings_cls, None)
+        source._data = data
+        return source
+
     def get_field_value(self, field: Any, field_name: str) -> tuple[Any, str, bool]:
         return self._data.get(field_name), field_name, False
 
@@ -111,6 +159,9 @@ class LunzSettings(BaseSettings):
         env_nested_delimiter="__",
         extra="ignore",
     )
+
+    # 配置中心引导：默认未启用，对既有服务零影响
+    config_center: ConfigCenterSettings = Field(default_factory=ConfigCenterSettings)
 
     @classmethod
     def config_file_env_var(cls) -> str:
@@ -138,13 +189,23 @@ class LunzSettings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        yaml_source = YamlConfigSource(settings_cls, cls.resolve_config_file())
-        # init（代码显式传入）> 环境变量 > YAML > 默认值；file_secret 次之
+        yaml_data = load_yaml_config(cls.resolve_config_file() or "") if cls.resolve_config_file() else {}
+        overlay = _REMOTE_OVERLAY.get()
+        if overlay:
+            from lunz.config.remote import deep_merge
+
+            yaml_data = deep_merge(yaml_data, overlay)
+        yaml_source = YamlConfigSource.from_data(settings_cls, yaml_data)
+        # init（代码显式传入）> 环境变量 > （YAML+配置中心） > 默认值；file_secret 次之
         return (init_settings, env_settings, dotenv_settings, yaml_source, file_secret_settings)
 
     @classmethod
-    def load(cls, **overrides: Any) -> LunzSettings:
-        """装载并校验；必填缺失时抛 MissingConfigError 并列出全部缺失项。"""
+    def load(cls, *, remote_overlay: dict[str, Any] | None = None, **overrides: Any) -> LunzSettings:
+        """装载并校验；必填缺失时抛 MissingConfigError 并列出全部缺失项。
+
+        remote_overlay：配置中心拉取的覆盖层，并入 YAML 优先级层（环境变量之下）。
+        """
+        token = _REMOTE_OVERLAY.set(remote_overlay) if remote_overlay is not None else None
         try:
             return cls(**overrides)
         except ValidationError as exc:
@@ -154,6 +215,43 @@ class LunzSettings(BaseSettings):
             if missing:
                 raise MissingConfigError(missing) from exc
             raise
+        finally:
+            if token is not None:
+                _REMOTE_OVERLAY.reset(token)
+
+    @classmethod
+    async def load_remote(cls, **overrides: Any) -> LunzSettings:
+        """两阶段装载：先静态 bootstrap → 启用配置中心则拉取 overlay → 并入重载。
+
+        - config_center.enabled=False（默认）：等价于 load()，零开销；
+        - 拉取失败：required=True 抛 RemoteConfigError 中止启动；
+          required=False 记 warning 后按无 overlay 继续（仅适合可选配置场景）。
+        """
+        import logging
+
+        from lunz.config.remote import RemoteConfigError, fetch_remote_overlay
+
+        bootstrap = cls.load(**overrides)
+        center = bootstrap.config_center
+        if not center.enabled:
+            return bootstrap
+        try:
+            overlay = await fetch_remote_overlay(center)
+        except RemoteConfigError:
+            if center.required:
+                raise
+            logging.getLogger("lunz.config").warning(
+                "配置中心拉取失败，按 required=false 降级为本地配置启动", exc_info=True
+            )
+            return bootstrap
+        return cls.load(remote_overlay=overlay, **overrides)
+
+    @classmethod
+    def load_remote_sync(cls, **overrides: Any) -> LunzSettings:
+        """load_remote 的同步版本：只能在还没有事件循环的启动早期调用。"""
+        import asyncio
+
+        return asyncio.run(cls.load_remote(**overrides))
 
     def redacted_dict(self) -> dict[str, Any]:
         """导出用于启动日志的配置视图：键名含敏感词的值替换为 ***。"""

@@ -10,8 +10,14 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import json
 import os
 import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -107,7 +113,7 @@ class AliyunOssStorage:
         bucket: str,
     ) -> None:
         try:
-            import oss2  # type: ignore[import-not-found]
+            import oss2  # type: ignore[import-untyped]
         except ImportError as exc:
             raise StorageError("未安装 oss2：pip install lunz-files[oss]") from exc
         self._oss2 = oss2
@@ -160,6 +166,227 @@ class AliyunOssStorage:
 
     async def signed_url(self, *, key: str, ttl_seconds: int = 3600) -> str:
         bucket = self._get_bucket()
+
+        def _sign() -> str:
+            url: str = bucket.sign_url("GET", key, ttl_seconds)
+            return url
+
+        try:
+            return await asyncio.to_thread(_sign)
+        except Exception as exc:
+            raise StorageError(f"签名 URL 生成失败：{exc}") from exc
+
+
+class StsOssStorage:
+    """STS 临时凭证模式 OSS（公司 sre-open-api）：身份中心换 token → buckets/sts 换 STS → oss2.StsAuth 上传。
+
+    公司内网 OSS 不发长效 AK/SK，统一经内部平台签发带时效的 STS 凭证；
+    token / STS 均带缓存并在到期前主动刷新，signed_url 用 STS 自签（与 AliyunOssStorage 行为一致）。
+    """
+
+    _TOKEN_REFRESH_MARGIN = 30.0
+    _STS_REFRESH_MARGIN = 60.0
+    _STS_FALLBACK_TTL = 3600.0
+
+    def __init__(
+        self,
+        *,
+        identity_url: str,
+        client_id: str,
+        client_secret: str,
+        scope: str,
+        sts_url: str,
+        bucket: str,
+        app_code: str,
+        request_timeout: float = 30.0,
+    ) -> None:
+        required = {
+            "identity_url": identity_url,
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "scope": scope,
+            "sts_url": sts_url,
+            "bucket": bucket,
+            "app_code": app_code,
+        }
+        missing = [name for name, value in required.items() if not value]
+        if missing:
+            raise StorageError(f"STS OSS 配置不完整：{', '.join(missing)}")
+        self._identity_url = identity_url
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._scope = scope
+        self._sts_url = sts_url
+        self._bucket_name = bucket
+        self._app_code = app_code
+        self._request_timeout = request_timeout
+        self._token: str | None = None
+        self._token_expire_at = 0.0
+        self._sts: dict[str, Any] | None = None
+        self._sts_expire_at = 0.0
+        self._bucket_obj: Any = None
+        self._bucket_sts: dict[str, Any] | None = None
+
+    # ---- 凭证获取（同步 HTTP，调用方经 to_thread 包装） ----
+
+    def _post_form(self, url: str, fields: dict[str, str]) -> dict[str, Any]:
+        body = urllib.parse.urlencode(fields).encode()
+        request = urllib.request.Request(  # noqa: S310 - URL 来自部署配置，非用户输入
+            url,
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        return self._post(request, url)
+
+    def _post_json(self, url: str, payload: dict[str, Any], bearer: str) -> dict[str, Any]:
+        body = json.dumps(payload).encode()
+        request = urllib.request.Request(  # noqa: S310 - URL 来自部署配置，非用户输入
+            url,
+            data=body,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {bearer}"},
+            method="POST",
+        )
+        return self._post(request, url)
+
+    def _post(self, request: urllib.request.Request, url: str) -> dict[str, Any]:
+        try:
+            with urllib.request.urlopen(  # noqa: S310 - URL 来自部署配置，非用户输入
+                request, timeout=self._request_timeout
+            ) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read()[:300]
+            raise StorageError(f"OSS 服务请求失败 {url}：HTTP {exc.code} {detail!r}") from exc
+        except OSError as exc:
+            raise StorageError(f"OSS 服务不可达 {url}：{exc}") from exc
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise StorageError(f"OSS 服务返回非 JSON：{url}") from exc
+        if not isinstance(data, dict):
+            raise StorageError(f"OSS 服务返回格式异常：{url}")
+        return data
+
+    async def _access_token(self) -> str:
+        if self._token and time.time() < self._token_expire_at - self._TOKEN_REFRESH_MARGIN:
+            return self._token
+        data = await asyncio.to_thread(
+            self._post_form,
+            self._identity_url,
+            {
+                "grant_type": "client_credentials",
+                "client_id": self._client_id,
+                "client_secret": self._client_secret,
+                "scope": self._scope,
+            },
+        )
+        token = data.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise StorageError("身份中心未返回 access_token")
+        try:
+            expires_in = int(data.get("expires_in") or 3600)
+        except (TypeError, ValueError):
+            expires_in = 3600
+        self._token = token
+        self._token_expire_at = time.time() + max(expires_in, 60)
+        return token
+
+    @staticmethod
+    def _sts_ttl(sts: dict[str, Any]) -> float:
+        """解析 STS 过期时间；无 Expiration 字段时按 1 小时保守刷新。"""
+        raw = sts.get("Expiration") or sts.get("expiration")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                expire_at = datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).timestamp()
+                remain = expire_at - time.time()
+                if remain > 120:
+                    return min(remain, 86400.0)
+            except ValueError:
+                pass
+        return StsOssStorage._STS_FALLBACK_TTL
+
+    async def _sts_credentials(self) -> dict[str, Any]:
+        if self._sts and time.time() < self._sts_expire_at - self._STS_REFRESH_MARGIN:
+            return self._sts
+        token = await self._access_token()
+        data = await asyncio.to_thread(
+            self._post_json,
+            self._sts_url,
+            {"bucketName": self._bucket_name, "appCode": self._app_code},
+            token,
+        )
+        sts = data.get("sts")
+        if not isinstance(sts, dict) or not sts:
+            raise StorageError("STS 服务未返回 sts 凭证")
+        self._sts = sts
+        self._sts_expire_at = time.time() + self._sts_ttl(sts)
+        return sts
+
+    async def _oss_bucket(self) -> Any:
+        sts = await self._sts_credentials()
+        if self._bucket_obj is None or self._bucket_sts is not sts:
+            try:
+                import oss2
+            except ImportError as exc:
+                raise StorageError("未安装 oss2：pip install lunz-files[oss]") from exc
+            try:
+                auth = oss2.StsAuth(
+                    sts["sts_AccessId"],
+                    sts["sts_AccessKeySecret"],
+                    sts["securityToken"],
+                )
+                endpoint = sts.get("endpoint")
+                if not isinstance(endpoint, str) or not endpoint:
+                    raise StorageError("STS 凭证缺少 endpoint")
+                self._bucket_obj = oss2.Bucket(auth, endpoint, self._bucket_name)
+            except KeyError as exc:
+                raise StorageError(f"STS 凭证字段缺失：{exc}") from exc
+            self._bucket_sts = sts
+        return self._bucket_obj
+
+    # ---- Storage 协议 ----
+
+    async def put(self, *, key: str, data: bytes, content_type: str = "application/octet-stream") -> str:
+        if not key.strip():
+            raise StorageError("object key 不能为空")
+        bucket = await self._oss_bucket()
+
+        def _put() -> str:
+            bucket.put_object(key, data, headers={"Content-Type": content_type})
+            return key
+
+        try:
+            return await asyncio.to_thread(_put)
+        except StorageError:
+            raise
+        except Exception as exc:
+            raise StorageError(f"对象上传失败：{exc}") from exc
+
+    async def get(self, *, key: str) -> bytes:
+        bucket = await self._oss_bucket()
+
+        def _get() -> bytes:
+            result = bucket.get_object(key)
+            data: bytes = result.read()
+            return data
+
+        try:
+            return await asyncio.to_thread(_get)
+        except Exception as exc:
+            raise StorageError(f"对象读取失败：{exc}") from exc
+
+    async def delete(self, *, key: str) -> None:
+        bucket = await self._oss_bucket()
+
+        def _delete() -> None:
+            with contextlib.suppress(Exception):
+                bucket.delete_object(key)
+
+        await asyncio.to_thread(_delete)
+
+    async def signed_url(self, *, key: str, ttl_seconds: int = 3600) -> str:
+        bucket = await self._oss_bucket()
 
         def _sign() -> str:
             url: str = bucket.sign_url("GET", key, ttl_seconds)
